@@ -1821,6 +1821,15 @@ function MacLib:Window(Settings)
 					end
 
 					toggle1.MouseButton1Click:Connect(Toggle)
+					if ToggleFunctions.Settings.ClickableLabel then
+						toggleName.Active = true
+						toggleName.InputBegan:Connect(function(input)
+							if input.UserInputType == Enum.UserInputType.MouseButton1
+								or input.UserInputType == Enum.UserInputType.Touch then
+								Toggle()
+							end
+						end)
+					end
 
 					function ToggleFunctions:Toggle()
 						Toggle()
@@ -6001,7 +6010,7 @@ local CONFIG = {
     BoxScale = 100, BoxTransparency = 0,
     AutoLifeColor = true,
     AliveColor = Color3.fromRGB(229, 57, 53),
-    DeadColor = Color3.fromRGB(15, 15, 15),
+    DeadColor = Color3.fromRGB(0, 0, 0),
     CustomChamsColor = Color3.fromRGB(229, 57, 53),
 }
 
@@ -6143,6 +6152,9 @@ local function looksLikeCharacter(model)
     if not model:IsA("Model") or not model:IsDescendantOf(Workspace) then
         return false
     end
+    if Players:GetPlayerFromCharacter(model) == LocalPlayer then
+        return false
+    end
     if model:FindFirstChildOfClass("Humanoid") then
         return true
     end
@@ -6164,19 +6176,6 @@ end
 
 local cachedTargets = {}
 local lastTargetScan = 0
-local function invalidateTargetCache()
-    lastTargetScan = 0
-end
-Players.PlayerAdded:Connect(function(player)
-    invalidateTargetCache()
-    player.CharacterAdded:Connect(invalidateTargetCache)
-    player.CharacterRemoving:Connect(invalidateTargetCache)
-end)
-Players.PlayerRemoving:Connect(invalidateTargetCache)
-for _, player in ipairs(Players:GetPlayers()) do
-    player.CharacterAdded:Connect(invalidateTargetCache)
-    player.CharacterRemoving:Connect(invalidateTargetCache)
-end
 local function targetModels()
     if os.clock() - lastTargetScan < 1.5 then
         return cachedTargets
@@ -6192,28 +6191,32 @@ local function targetModels()
         for _, player in ipairs(Players:GetPlayers()) do
             local character = player.Character
             if character and (model == character or model:IsDescendantOf(character)) then
-                -- Only whole character models are tracked; include the local player too.
-                if model ~= character then return end
+                if player == LocalPlayer or model ~= character then return end
                 break
             end
         end
 
-        if not requireCharacterShape or looksLikeCharacter(model) then
+        if model ~= LocalPlayer.Character
+            and (not requireCharacterShape or looksLikeCharacter(model)) then
             seen[model] = true
             table.insert(result, model)
         end
     end
 
     for _, player in ipairs(Players:GetPlayers()) do
-        add(player.Character, false)
+        if player ~= LocalPlayer then add(player.Character, false) end
     end
 
     for _, model in ipairs(CollectionService:GetTagged("BODYCAM_Target")) do
         add(model, false)
     end
 
-    -- NPCs should be tagged with BODYCAM_Target. Avoid a full Workspace:GetDescendants()
-    -- scan here: that scan was a major source of frame-time spikes in large maps.
+    -- Automatic fallback for custom NPC/player rigs without Humanoid or CollectionService tags.
+    for _, item in ipairs(Workspace:GetDescendants()) do
+        if item:IsA("Model") and looksLikeCharacter(item) then
+            add(item, false)
+        end
+    end
 
     cachedTargets = result
     return cachedTargets
@@ -6228,9 +6231,12 @@ local function updateBox(model, data)
     local hum = model:FindFirstChildOfClass("Humanoid")
     local healthValue = model:GetAttribute("Health")
     local isDead = (hum and hum.Health <= 0) or (typeof(healthValue) == "number" and healthValue <= 0)
-    local chamsColor = CONFIG.AutoLifeColor
-        and (isDead and CONFIG.DeadColor or CONFIG.AliveColor)
-        or CONFIG.CustomChamsColor
+    local chamsColor
+    if CONFIG.AutoLifeColor then
+        chamsColor = isDead and CONFIG.DeadColor or CONFIG.AliveColor
+    else
+        chamsColor = CONFIG.CustomChamsColor
+    end
     data.highlight.FillColor = chamsColor
     data.highlight.OutlineColor = chamsColor
     data.highlight.Enabled = CONFIG.Chams and model:IsDescendantOf(Workspace)
@@ -6302,7 +6308,18 @@ local function readTeamInfo(container)
     local keys = {"TeamName", "Team", "TeamId", "Faction", "Side", "TeamColor"}
     for _, key in ipairs(keys) do
         local value = container:GetAttribute(key)
-        if value ~= nil then return tostring(value) end
+        if value == nil then
+            local valueObject = container:FindFirstChild(key)
+            if valueObject and valueObject:IsA("ValueBase") then
+                value = valueObject.Value
+            end
+        end
+        if value ~= nil then
+            if typeof(value) == "Instance" then
+                return value.Name
+            end
+            return tostring(value)
+        end
     end
     return nil
 end
@@ -6344,16 +6361,22 @@ local function isFriendlyTarget(model)
         if LocalPlayer.TeamColor then localValues.TeamColor = tostring(LocalPlayer.TeamColor) end
     end
 
-    local targetValues = {
-        readTeamInfo(model),
-        targetPlayer and readTeamInfo(targetPlayer) or nil,
-        targetPlayer and readTeamInfo(targetPlayer.Character) or nil,
-    }
-    if targetPlayer and targetPlayer.Team then
-        table.insert(targetValues, tostring(targetPlayer.Team.Name))
+    local targetValues = {}
+    local function addTargetValue(value)
+        if value ~= nil then
+            table.insert(targetValues, tostring(value))
+        end
     end
-    if targetPlayer and targetPlayer.TeamColor then
-        table.insert(targetValues, tostring(targetPlayer.TeamColor))
+    addTargetValue(readTeamInfo(model))
+    if targetPlayer then
+        addTargetValue(readTeamInfo(targetPlayer))
+        addTargetValue(readTeamInfo(targetPlayer.Character))
+        if targetPlayer.Team then
+            addTargetValue(targetPlayer.Team.Name)
+        end
+        if targetPlayer.TeamColor then
+            addTargetValue(targetPlayer.TeamColor)
+        end
     end
 
     for _, targetValue in ipairs(targetValues) do
@@ -6368,11 +6391,24 @@ local function isFriendlyTarget(model)
 
     -- Optional CollectionService markers for custom NPC systems.
     if CollectionService:HasTag(model, "BODYCAM_Teammate")
-        or CollectionService:HasTag(model, "Friendly") then
+        or CollectionService:HasTag(model, "Friendly")
+        or (targetPlayer and targetPlayer.Character
+            and (CollectionService:HasTag(targetPlayer.Character, "BODYCAM_Teammate")
+                or CollectionService:HasTag(targetPlayer.Character, "Friendly"))) then
         return true
     end
 
     return false
+end
+
+local function aimPart(model)
+    for _, name in ipairs({"Head", "head", "HeadPart", "headPart"}) do
+        local part = model:FindFirstChild(name, true)
+        if part and part:IsA("BasePart") then
+            return part
+        end
+    end
+    return targetPart(model)
 end
 
 local function nearestTarget()
@@ -6380,7 +6416,7 @@ local function nearestTarget()
     local best, bestDist
     for _, model in ipairs(targetModels()) do
         if model:IsA("Model") and not isFriendlyTarget(model) then
-            local part = targetPart(model)
+            local part = aimPart(model)
             local hum = model:FindFirstChildOfClass("Humanoid")
             local healthValue = model:GetAttribute("Health")
             local alive = (hum and hum.Health > 0) or (not hum and (typeof(healthValue) ~= "number" or healthValue > 0))
@@ -6424,7 +6460,7 @@ RunService.RenderStepped:Connect(function(dt)
         visualAccumulator = 0
         local active = {}
         for _, model in ipairs(targetModels()) do
-            if model:IsA("Model") then
+            if model:IsA("Model") and model ~= LocalPlayer.Character and not isFriendlyTarget(model) then
                 active[model] = true
                 if not visuals[model] then makeVisual(model) end
                 updateBox(model, visuals[model])
@@ -6440,14 +6476,13 @@ RunService.RenderStepped:Connect(function(dt)
     -- Re-acquire a target at 15 Hz; camera smoothing remains frame-rate independent.
     if CONFIG.AimAssist and aimActive then
         aimAccumulator += dt
-        if aimAccumulator >= (1 / 30) then
+        if aimAccumulator >= (1 / 15) then
             aimAccumulator = 0
             cachedAimPart = nearestTarget()
         end
         if cachedAimPart and cachedAimPart:IsDescendantOf(Workspace) then
             local desired = CFrame.lookAt(camera.CFrame.Position, cachedAimPart.Position)
-            -- Faster response at high settings; frame-rate independent.
-            local alpha = 1 - math.exp(-((CONFIG.AimSpeed / 100) * 36) * dt)
+            local alpha = 1 - math.pow(0.001, math.clamp((CONFIG.AimSpeed / 100) * dt, 0, 1))
             camera.CFrame = camera.CFrame:Lerp(desired, alpha)
         else
             cachedAimPart = nil
@@ -6478,37 +6513,60 @@ do
     slider(a, "Скорость наведения", "AimSpeed", 10, 100, 10)
     slider(a, "FOV Radius", "FOV", 40, 400, 10)
     toggle(a, "Показывать FOV", "ShowFOV")
-    a:Paragraph({Header = "Target setup", Body = "Aim Assist не выбирает союзников и собственного персонажа. Приоритетная точка — Head. NPC для ESP добавляй тегом BODYCAM_Target."})
+    a:Paragraph({Header = "Target setup", Body = "Свои исключаются по Team / TeamColor и атрибутам TeamName, Team, TeamId или Faction. NPC можно пометить BODYCAM_Target. Клавиша переключает наведение."})
 end
 -- VISUALS tab
 do
     local v = section(tabs.Visual, "Left", "PLAYER / NPC VISUALS")
     toggle(v, "2D Corner Boxes", "Boxes")
-    toggle(v, "Chams / Highlight", "Chams")
-    toggle(v, "Автоцвет: живой / мёртвый", "AutoLifeColor")
-    v:Colorpicker({
-        Name = "Chams / Highlight color",
+
+    local autoLifeColorToggle
+    local chamsColorPicker
+    v:Toggle({
+        Name = "Chams / Highlight",
+        Default = CONFIG.Chams,
+        ClickableLabel = true,
+        Callback = function(value)
+            CONFIG.Chams = value
+            if autoLifeColorToggle then
+                autoLifeColorToggle:SetVisibility(value)
+            end
+            if chamsColorPicker then
+                chamsColorPicker:SetVisibility(value)
+            end
+        end
+    }, "BODYCAM_Chams")
+
+    autoLifeColorToggle = v:Toggle({
+        Name = "Автоцвет: живой красный / умерший чёрный",
+        Default = CONFIG.AutoLifeColor,
+        Callback = function(value)
+            CONFIG.AutoLifeColor = value
+        end
+    }, "BODYCAM_AutoLifeColor")
+
+    chamsColorPicker = v:Colorpicker({
+        Name = "Свой цвет Chams / Highlight",
         Default = CONFIG.CustomChamsColor,
         Callback = function(color)
             CONFIG.CustomChamsColor = color
-            CONFIG.AutoLifeColor = false
-            for model, data in pairs(visuals) do
-                local hum = model:FindFirstChildOfClass("Humanoid")
-                local hp = model:GetAttribute("Health")
-                local dead = (hum and hum.Health <= 0) or (typeof(hp) == "number" and hp <= 0)
-                local selected = CONFIG.AutoLifeColor
-                    and (dead and CONFIG.DeadColor or CONFIG.AliveColor)
-                    or CONFIG.CustomChamsColor
-                data.highlight.FillColor = selected
-                data.highlight.OutlineColor = selected
+            if CONFIG.AutoLifeColor then
+                CONFIG.AutoLifeColor = false
+                if autoLifeColorToggle then
+                    autoLifeColorToggle:UpdateState(false)
+                end
             end
         end
     }, "BODYCAM_ChamsColor")
+
+    autoLifeColorToggle:SetVisibility(CONFIG.Chams)
+    chamsColorPicker:SetVisibility(CONFIG.Chams)
+
     toggle(v, "Health Bar", "Health")
     toggle(v, "Distance", "Distance")
     slider(v, "Размер боксов", "BoxScale", 50, 150, 5)
     slider(v, "Прозрачность боксов", "BoxTransparency", 0, 90, 5)
-    v:Paragraph({Header = "Chams", Body = "ESP/Chams отображают всех игроков, включая союзников и собственного персонажа. Красный — живой, чёрный — мёртвый. Отключи автоцвет, чтобы использовать выбранный цвет."})
+    v:Paragraph({Header = "Chams", Body = "Нажми на надпись или переключатель Chams / Highlight, чтобы открыть настройки цвета ниже. Собственный персонаж и союзники исключаются."})
     v:Paragraph({Header = "2D boxes", Body = "ESP обновляется с ограничением частоты, чтобы снизить нагрузку."})
 end
 -- LINES tab
